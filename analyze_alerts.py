@@ -221,29 +221,67 @@ def load_rain_times(path):
     return spans, days
 
 
+def _log_start_date():
+    """วันแรกที่มีใน alert_log / radar_watch — ใช้กำหนดช่วงที่ต้องดึงเฉลย"""
+    first = []
+    for path in (LOG, WATCH):
+        try:
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                rd = csv.reader(f)
+                next(rd, None)
+                for row in rd:
+                    if row and row[0][:4].isdigit():
+                        first.append(row[0][:10])
+                        break
+        except OSError:
+            pass
+    return min(first) if first else (datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d")
+
+
 def fetch_actual_rain():
     """
     ดึงฝนจริงรายชั่วโมงย้อนหลังจาก Open-Meteo ที่พิกัดบ้าน — คืน dict{ชั่วโมง: มม.}
 
-    ใช้ past_days ซึ่งให้ค่าที่วัด/วิเคราะห์ของอดีต เป็น "เฉลย" ได้โดยไม่ต้อง
-    ให้คนจด ข้อควรรู้: มันเป็นค่า reanalysis ของ Open-Meteo เอง ไม่ใช่มาตรวัด
-    น้ำฝนจริงที่หลังบ้าน และมาจากค่ายเดียวกับโมเดลที่ใช้เตือน จึงมีความสัมพันธ์
-    กันบ้าง ถือเป็น "ประมาณการที่ดี" ไม่ใช่คำตัดสินสุดท้าย
+    ใช้เป็น "เฉลย" ได้โดยไม่ต้องให้คนจด ข้อควรรู้: เป็นค่าวิเคราะห์ของ Open-Meteo
+    เอง ไม่ใช่มาตรวัดน้ำฝนหลังบ้าน และมาจากค่ายเดียวกับโมเดลที่ใช้เตือน
+    ถือเป็น "ประมาณการที่ดี" ไม่ใช่คำตัดสินสุดท้าย
+
+    แหล่งหลัก = historical-forecast API ตั้งแต่วันแรกของ log ถึงวันนี้
+    เดิมใช้ forecast?past_days=92 อย่างเดียว แต่ตรวจพบ (9 ธ.ค. 69) ว่าช่วงปลาย
+    ของหน้าต่าง 92 วันคืนค่าเป็นศูนย์เกือบหมด — ก.ย. ได้ฝน 24 ชม. ขณะที่
+    historical-forecast และ ERA5 ได้ 221 ชม. (475 มม.) ตรงกัน ทำให้ความแม่น ก.ย.
+    ดูต่ำผิดจริง (11% แทนที่จะ ~70%) และ past_days ย้อนได้แค่ 92 วัน
+    past_days=3 ใช้เติมเฉพาะชั่วโมงล่าสุดที่ historical-forecast ยังไม่มี
     """
-    url = (f"https://api.open-meteo.com/v1/forecast?latitude={LAT}&longitude={LON}"
-           f"&hourly=precipitation&timezone=Asia/Bangkok&past_days=92&forecast_days=1")
-    try:
-        with urllib.request.urlopen(url, timeout=60) as r:
-            h = json.load(r)["hourly"]
-    except Exception as e:
-        print(f"  ดึงฝนจริงจาก Open-Meteo ไม่ได้ ({e}) — ข้ามการเทียบอัตโนมัติ")
-        return None
+    start = _log_start_date()
+    end = datetime.now().strftime("%Y-%m-%d")
+    urls = [
+        (f"https://historical-forecast-api.open-meteo.com/v1/forecast?latitude={LAT}"
+         f"&longitude={LON}&hourly=precipitation&timezone=Asia/Bangkok"
+         f"&start_date={start}&end_date={end}"),
+        (f"https://api.open-meteo.com/v1/forecast?latitude={LAT}&longitude={LON}"
+         f"&hourly=precipitation&timezone=Asia/Bangkok&past_days=3&forecast_days=1"),
+    ]
     out = {}
-    for t, mm in zip(h.get("time", []), h.get("precipitation", [])):
+    for i, url in enumerate(urls):
         try:
-            out[datetime.strptime(t, "%Y-%m-%dT%H:%M")] = mm or 0
-        except ValueError:
-            pass
+            with urllib.request.urlopen(url, timeout=90) as r:
+                h = json.load(r)["hourly"]
+        except Exception as e:
+            print(f"  ดึงฝนจริงจาก Open-Meteo ไม่ได้ ({e})")
+            continue
+        now = datetime.now()
+        for t, mm in zip(h.get("time", []), h.get("precipitation", [])):
+            try:
+                k = datetime.strptime(t, "%Y-%m-%dT%H:%M")
+            except ValueError:
+                continue
+            if mm is None or k > now:
+                continue          # ไม่มีค่า / เป็นพยากรณ์อนาคต ไม่ใช่เฉลย
+            if i == 0 or k not in out:
+                out[k] = mm
+    if not out:
+        print("  — ข้ามการเทียบอัตโนมัติ")
     return out or None
 
 
